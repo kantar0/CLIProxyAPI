@@ -493,6 +493,21 @@ nonstream-keepalive-interval: 0
 #     support-prompt-cache-key: false # optional: derive prompt_cache_key for requests from all input protocols
 #     disable-cooling: false # optional: per-provider override for auth/model cooldown scheduling
 #     request-retry: 3 # optional: per-provider override of the global request-retry; 0 disables retries; omit or set < 0 to use the global value
+#     # requests-per-minute smooths out bursts to upstream providers that impose strict RPM limits.
+#     # An upstream 429 also pauses this provider until its Retry-After (or one minute when absent),
+#     # because providers that count failures keep the window saturated with rejected retries.
+#     requests-per-minute: 30
+#     # non-stream-tool-calls works around aggregators that stream tool calls with an
+#     # empty "arguments" string. Tool-bearing streaming requests are sent to the
+#     # upstream without streaming and the SSE frames are synthesized locally, so the
+#     # client still receives a stream. Requests without tools are unaffected.
+#     non-stream-tool-calls: false
+#     response-cache: # optional: reuse upstream responses for byte-identical requests (useful for aggregators that bill every retry and offer no prompt caching)
+#       enabled: false # default false; only exact same-payload requests hit the cache
+#       ttl: "5m" # optional: entry lifetime; default 5m
+#       max-entries: 256 # optional: retained responses; default 256
+#       max-entry-bytes: 2097152 # optional: per-response size limit; default 2 MiB
+#       models: [] # optional: restrict caching to these upstream model names; empty caches every model
 #     headers:
 #       X-Custom-Header: "custom-value"
 #     api-key-entries:

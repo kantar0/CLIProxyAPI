@@ -140,6 +140,11 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 			translated = updated
 		}
 		translated = sanitizeOpenAIResponsesReasoningEncryptedContent(ctx, "openai compat executor", translated)
+	} else {
+		// Some OpenAI-compatible aggregators fall back to SSE when "stream" is absent,
+		// answering with event-stream frames under an application/json content type.
+		// This is the non-streaming path, so ask for a single JSON reply explicitly.
+		translated = helps.SetBoolIfDifferent(translated, "stream", false)
 	}
 	reporter.SetTranslatedReasoningEffort(translated, to.String())
 
@@ -164,6 +169,21 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 		authLabel = auth.Label
 		authType, authValue = auth.AccountInfo()
 	}
+
+	// Serve byte-identical repeats from the provider response cache when enabled.
+	// Upstream aggregators without prompt caching bill every retry at full price.
+	responseCache, cacheKey := helps.ResponseCacheLookup(e.resolveCompatConfig(auth), e.Identifier(), authID, url, baseModel, responseFormat.String(), false, translated)
+	if responseCache != nil {
+		if entry, ok := responseCache.Get(cacheKey); ok && !entry.Stream {
+			helps.LogWithRequestID(ctx).Debugf("openai compat executor: response cache hit for model %s", baseModel)
+			reporter.Publish(ctx, helps.ParseOpenAIUsage(entry.Payload))
+			reporter.EnsurePublished(ctx)
+			var cachedParam any
+			cachedOut := sdktranslator.TranslateNonStream(ctx, to, responseFormat, req.Model, opts.OriginalRequest, translated, entry.Payload, &cachedParam)
+			return cliproxyexecutor.Response{Payload: cachedOut}, nil
+		}
+	}
+
 	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
 		URL:       url,
 		Method:    http.MethodPost,
@@ -175,6 +195,10 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 		AuthType:  authType,
 		AuthValue: authValue,
 	})
+
+	if errRate := helps.WaitProviderRateLimit(ctx, e.resolveCompatConfig(auth), e.Identifier(), authID); errRate != nil {
+		return resp, errRate
+	}
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
@@ -193,6 +217,9 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 		b, _ := io.ReadAll(httpResp.Body)
 		helps.AppendAPIResponseChunk(ctx, e.cfg, b)
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
+		if httpResp.StatusCode == http.StatusTooManyRequests {
+			helps.NoteProviderRateLimited(e.resolveCompatConfig(auth), e.Identifier(), authID, httpResp.Header)
+		}
 		err = statusErr{code: httpResp.StatusCode, msg: string(b)}
 		return resp, err
 	}
@@ -202,6 +229,9 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 		return resp, err
 	}
 	helps.AppendAPIResponseChunk(ctx, e.cfg, body)
+	if responseCache != nil {
+		responseCache.Store(cacheKey, body, false)
+	}
 	reporter.Publish(ctx, helps.ParseOpenAIUsage(body))
 	// Ensure we at least record the request even if upstream doesn't return usage
 	reporter.EnsurePublished(ctx)
@@ -267,6 +297,10 @@ func (e *OpenAICompatExecutor) executeImages(ctx context.Context, auth *cliproxy
 		AuthValue: authValue,
 	})
 
+	if errRate := helps.WaitProviderRateLimit(ctx, e.resolveCompatConfig(auth), e.Identifier(), authID); errRate != nil {
+		return resp, errRate
+	}
+
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
 	httpResp, err := httpClient.Do(httpReq)
@@ -291,6 +325,9 @@ func (e *OpenAICompatExecutor) executeImages(ctx context.Context, auth *cliproxy
 
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), body))
+		if httpResp.StatusCode == http.StatusTooManyRequests {
+			helps.NoteProviderRateLimited(e.resolveCompatConfig(auth), e.Identifier(), authID, httpResp.Header)
+		}
 		err = statusErr{code: httpResp.StatusCode, msg: string(body)}
 		return resp, err
 	}
@@ -347,6 +384,12 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 		}
 	}
 
+	// Aggregators that truncate streamed tool call arguments are served through the
+	// non-streaming endpoint, with the SSE frames synthesized from the JSON reply.
+	if helps.ShouldForceNonStreamToolCalls(e.resolveCompatConfig(auth), translated) {
+		return e.executeStreamViaNonStream(ctx, auth, req, opts, reporter, baseURL, apiKey, to, responseFormat, translated, originalPayload)
+	}
+
 	// Request usage data in the final streaming chunk so that token statistics
 	// are captured even when the upstream is an OpenAI-compatible provider.
 	translated = helps.SetBoolIfDifferent(translated, "stream_options.include_usage", true)
@@ -375,6 +418,18 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 		authLabel = auth.Label
 		authType, authValue = auth.AccountInfo()
 	}
+
+	// Replay byte-identical streaming repeats from the provider response cache.
+	// Cached frames are the raw upstream SSE payloads, so they flow through the same
+	// translator pipeline that produced the original downstream output.
+	responseCache, cacheKey := helps.ResponseCacheLookup(e.resolveCompatConfig(auth), e.Identifier(), authID, url, baseModel, responseFormat.String(), true, translated)
+	if responseCache != nil {
+		if entry, ok := responseCache.Get(cacheKey); ok && entry.Stream {
+			helps.LogWithRequestID(ctx).Debugf("openai compat executor: response cache hit for streaming model %s", baseModel)
+			return e.replayCachedStream(ctx, reporter, entry.Payload, to, responseFormat, req, opts, translated, originalPayload), nil
+		}
+	}
+
 	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
 		URL:       url,
 		Method:    http.MethodPost,
@@ -386,6 +441,10 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 		AuthType:  authType,
 		AuthValue: authValue,
 	})
+
+	if errRate := helps.WaitProviderRateLimit(ctx, e.resolveCompatConfig(auth), e.Identifier(), authID); errRate != nil {
+		return nil, errRate
+	}
 
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
@@ -401,6 +460,9 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
 		if errClose := httpResp.Body.Close(); errClose != nil {
 			log.Errorf("openai compat executor: close response body error: %v", errClose)
+		}
+		if httpResp.StatusCode == http.StatusTooManyRequests {
+			helps.NoteProviderRateLimited(e.resolveCompatConfig(auth), e.Identifier(), authID, httpResp.Header)
 		}
 		err = statusErr{code: httpResp.StatusCode, msg: string(b)}
 		return nil, err
@@ -423,6 +485,7 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 		var streamAborted bool
 		var upstreamEvent string
 		var frameData [][]byte
+		var cachedFrames []string
 		defer streamUsage.Publish(ctx, reporter)
 
 		publishStreamError := func(streamErr statusErr, containsPayload bool) {
@@ -478,6 +541,9 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 			}
 
 			streamLine := append([]byte("data: "), dataPayload...)
+			if responseCache != nil {
+				cachedFrames = append(cachedFrames, string(dataPayload))
+			}
 			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, opts.OriginalRequest, translated, streamLine, &param, claudeInputTokens)
 			for i := range chunks {
 				select {
@@ -563,8 +629,144 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 		// Ensure we record the request if no usage chunk was ever seen.
 		streamUsage.Publish(ctx, reporter)
 		reporter.EnsurePublished(ctx)
+		// Only complete, uninterrupted streams are cacheable; a partial replay would
+		// otherwise be served as if it were a finished response.
+		if responseCache != nil && seenDone && !streamFailed && !streamAborted && errScan == nil && len(cachedFrames) > 0 {
+			responseCache.Store(cacheKey, helps.EncodeCachedStreamFrames(cachedFrames), true)
+		}
 	}()
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+}
+
+// executeStreamViaNonStream serves a streaming request through the upstream's
+// non-streaming endpoint and rebuilds the SSE frames locally. It exists for
+// aggregators that drop tool call arguments when streaming; see
+// helps.ShouldForceNonStreamToolCalls for the rationale.
+func (e *OpenAICompatExecutor) executeStreamViaNonStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, reporter *helps.UsageReporter, baseURL, apiKey string, to, responseFormat sdktranslator.Format, translated, originalPayload []byte) (*cliproxyexecutor.StreamResult, error) {
+	translated = helps.SetBoolIfDifferent(translated, "stream", false)
+	translated = helps.DeleteJSONField(translated, "stream_options")
+	reporter.SetTranslatedReasoningEffort(translated, to.String())
+
+	baseModel := thinking.ParseSuffix(req.Model).ModelName
+	url := strings.TrimSuffix(baseURL, "/") + "/chat/completions"
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(translated))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	httpReq.Header.Set("User-Agent", "cli-proxy-openai-compat")
+	var attrs map[string]string
+	if auth != nil {
+		attrs = auth.Attributes
+	}
+	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
+	var authID, authLabel, authType, authValue string
+	if auth != nil {
+		authID = auth.ID
+		authLabel = auth.Label
+		authType, authValue = auth.AccountInfo()
+	}
+
+	// The cache is keyed as a streaming entry so replays reuse the synthesized frames.
+	responseCache, cacheKey := helps.ResponseCacheLookup(e.resolveCompatConfig(auth), e.Identifier(), authID, url, baseModel, responseFormat.String(), true, translated)
+	if responseCache != nil {
+		if entry, ok := responseCache.Get(cacheKey); ok && entry.Stream {
+			helps.LogWithRequestID(ctx).Debugf("openai compat executor: response cache hit for synthesized stream model %s", baseModel)
+			return e.replayCachedStream(ctx, reporter, entry.Payload, to, responseFormat, req, opts, translated, originalPayload), nil
+		}
+	}
+
+	helps.RecordAPIRequest(ctx, e.cfg, helps.UpstreamRequestLog{
+		URL:       url,
+		Method:    http.MethodPost,
+		Headers:   httpReq.Header.Clone(),
+		Body:      translated,
+		Provider:  e.Identifier(),
+		AuthID:    authID,
+		AuthLabel: authLabel,
+		AuthType:  authType,
+		AuthValue: authValue,
+	})
+
+	if errRate := helps.WaitProviderRateLimit(ctx, e.resolveCompatConfig(auth), e.Identifier(), authID); errRate != nil {
+		return nil, errRate
+	}
+
+	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+	httpClient = reporter.TrackHTTPClient(httpClient)
+	httpResp, err := httpClient.Do(httpReq)
+	if err != nil {
+		helps.RecordAPIResponseError(ctx, e.cfg, err)
+		return nil, err
+	}
+	defer func() {
+		if errClose := httpResp.Body.Close(); errClose != nil {
+			log.Errorf("openai compat executor: close response body error: %v", errClose)
+		}
+	}()
+	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
+	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		b, _ := io.ReadAll(httpResp.Body)
+		helps.AppendAPIResponseChunk(ctx, e.cfg, b)
+		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
+		if httpResp.StatusCode == http.StatusTooManyRequests {
+			helps.NoteProviderRateLimited(e.resolveCompatConfig(auth), e.Identifier(), authID, httpResp.Header)
+		}
+		return nil, statusErr{code: httpResp.StatusCode, msg: string(b)}
+	}
+	body, err := io.ReadAll(httpResp.Body)
+	if err != nil {
+		helps.RecordAPIResponseError(ctx, e.cfg, err)
+		return nil, err
+	}
+	helps.AppendAPIResponseChunk(ctx, e.cfg, body)
+
+	frames := helps.SynthesizeOpenAIStreamFrames(body)
+	if len(frames) == 0 {
+		errSynth := statusErr{code: http.StatusBadGateway, msg: "upstream non-streaming reply could not be converted to a stream"}
+		helps.RecordAPIResponseError(ctx, e.cfg, errSynth)
+		return nil, errSynth
+	}
+	cached := helps.EncodeCachedStreamFrames(frames)
+	if responseCache != nil {
+		responseCache.Store(cacheKey, cached, true)
+	}
+	// Usage is carried by the synthesized terminal frame, so the replay pipeline
+	// publishes it exactly once.
+	result := e.replayCachedStream(ctx, reporter, cached, to, responseFormat, req, opts, translated, originalPayload)
+	result.Headers = httpResp.Header.Clone()
+	return result, nil
+}
+
+// replayCachedStream feeds cached upstream SSE frames through the normal
+// translation pipeline so a cache hit is indistinguishable from a live stream.
+func (e *OpenAICompatExecutor) replayCachedStream(ctx context.Context, reporter *helps.UsageReporter, cached []byte, to, responseFormat sdktranslator.Format, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, translated, originalPayload []byte) *cliproxyexecutor.StreamResult {
+	from := opts.SourceFormat
+	out := make(chan cliproxyexecutor.StreamChunk)
+	go func() {
+		defer close(out)
+		claudeInputTokens := helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload)
+		var param any
+		var streamUsage helps.StreamUsageBuffer
+		for _, frame := range helps.DecodeCachedStreamFrames(cached) {
+			streamLine := append([]byte("data: "), frame...)
+			streamUsage.ObserveOpenAIStream(streamLine)
+			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, opts.OriginalRequest, translated, streamLine, &param, claudeInputTokens)
+			for i := range chunks {
+				select {
+				case out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+		streamUsage.Publish(ctx, reporter)
+		reporter.EnsurePublished(ctx)
+	}()
+	return &cliproxyexecutor.StreamResult{Chunks: out}
 }
 
 func (e *OpenAICompatExecutor) executeImagesStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, endpointPath string) (_ *cliproxyexecutor.StreamResult, err error) {
@@ -624,6 +826,10 @@ func (e *OpenAICompatExecutor) executeImagesStream(ctx context.Context, auth *cl
 		AuthValue: authValue,
 	})
 
+	if errRate := helps.WaitProviderRateLimit(ctx, e.resolveCompatConfig(auth), e.Identifier(), authID); errRate != nil {
+		return nil, errRate
+	}
+
 	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
 	httpResp, err := httpClient.Do(httpReq)
@@ -644,6 +850,9 @@ func (e *OpenAICompatExecutor) executeImagesStream(ctx context.Context, auth *cl
 		}
 		helps.AppendAPIResponseChunk(ctx, e.cfg, body)
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), body))
+		if httpResp.StatusCode == http.StatusTooManyRequests {
+			helps.NoteProviderRateLimited(e.resolveCompatConfig(auth), e.Identifier(), authID, httpResp.Header)
+		}
 		return nil, statusErr{code: httpResp.StatusCode, msg: string(body)}
 	}
 

@@ -627,12 +627,49 @@ type OpenAICompatibility struct {
 	// SupportPromptCacheKey enables derived prompt_cache_key injection for supported requests.
 	SupportPromptCacheKey bool `yaml:"support-prompt-cache-key,omitempty" json:"support-prompt-cache-key,omitempty"`
 
+	// RequestsPerMinute limits the outgoing request rate to this upstream provider
+	// to prevent 429 rate limit errors (e.g., 30 for max 30 req/min). 0 means unlimited.
+	RequestsPerMinute int `yaml:"requests-per-minute,omitempty" json:"requests-per-minute,omitempty"`
+
+	// ResponseCache caches identical upstream responses for providers that bill every
+	// request at full price and offer no prompt caching of their own.
+	ResponseCache ResponseCacheConfig `yaml:"response-cache,omitempty" json:"response-cache,omitempty"`
+
 	// DisableCooling disables auth/model cooldown scheduling for this provider when true.
 	DisableCooling bool `yaml:"disable-cooling,omitempty" json:"disable-cooling,omitempty"`
+
+	// NonStreamToolCalls sends tool-bearing streaming requests to the upstream as
+	// non-streaming calls and synthesizes the SSE frames locally. Some aggregators
+	// stream tool calls with an empty "arguments" string, which leaves clients with
+	// an unusable tool call; the same request returns complete arguments when it is
+	// not streamed. Only affects requests that declare tools.
+	NonStreamToolCalls bool `yaml:"non-stream-tool-calls,omitempty" json:"non-stream-tool-calls,omitempty"`
 
 	// RequestRetry optionally overrides the global request-retry for this provider.
 	// Nil or a negative value means "use the global request-retry". 0 disables retries.
 	RequestRetry *int `yaml:"request-retry,omitempty" json:"request-retry,omitempty"`
+}
+
+// ResponseCacheConfig configures the upstream response cache for an OpenAI-compatible provider.
+// The cache only serves byte-identical requests, so it never changes the answer a client
+// would have received for a different payload.
+type ResponseCacheConfig struct {
+	// Enabled turns the response cache on for this provider. Default false.
+	Enabled bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+
+	// TTL is how long a cached response stays valid (duration string such as "5m").
+	// Empty or invalid values use the 5m default.
+	TTL string `yaml:"ttl,omitempty" json:"ttl,omitempty"`
+
+	// MaxEntries bounds the number of retained responses. <= 0 uses the default.
+	MaxEntries int `yaml:"max-entries,omitempty" json:"max-entries,omitempty"`
+
+	// MaxEntryBytes bounds the size of a single cached response. <= 0 uses the default.
+	MaxEntryBytes int `yaml:"max-entry-bytes,omitempty" json:"max-entry-bytes,omitempty"`
+
+	// Models optionally restricts caching to these upstream model names.
+	// An empty list caches every model served by this provider.
+	Models []string `yaml:"models,omitempty" json:"models,omitempty"`
 }
 
 // OpenAICompatibilityAPIKey represents an API key configuration with optional proxy setting.

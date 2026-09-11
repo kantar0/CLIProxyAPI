@@ -1,14 +1,18 @@
 # Binaries
 cli-proxy-api
+cliproxyapi
 *.exe
 
 # Configuration
 config.yaml
+config.yaml.bak
+config.yaml.bak-*
 .env
 
 # Generated content
 bin/*
 /logs
+*.log
 conv/*
 temp/*
 refs/*
